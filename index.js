@@ -1,17 +1,54 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync } from 'fs';
-import { join } from 'path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, appendFileSync, readdirSync } from 'fs';
+import { join, dirname } from 'path';
+import { createRequire } from 'module';
+import { randomUUID } from 'crypto';
+
+const require_ = createRequire(import.meta.url);
+
+// Validation constants
+const VALID_CATEGORIES = new Set([
+  'PROCESS_VIOLATION', 'FACTUAL_ERROR', 'STYLE_VIOLATION',
+  'ASSUMPTION_WRONG', 'RULE_REPEATED', 'SCOPE_DRIFT', 'OTHER',
+  // Additional categories from eval dataset
+  'external-write-violation', 'process-violation', 'factual-error',
+  'style-violation', 'localhost-violation', 'debugging-too-long',
+  'time-estimate', 'scope-creep',
+]);
 
 /** @param {import('openclaw/plugin-sdk').OpenClawPluginApi} api */
 export default function reflectionGuard(api) {
   // Per-session state
-  const priorAssistantMsg = new Map();
-  const pendingInjection = new Map();
-  const classifying = new Set();
+  const priorAssistantMsg = new Map();   // sessionKey → string
+  const pendingInjection = new Map();    // sessionKey → string
+  const classifying = new Map();         // sessionKey → Promise (for await-on-next-turn)
+  const pendingQueue = new Map();        // sessionKey → Array<{assistantText, userText}>
   const subagentSessions = new Set();
+  const sessionLastSeen = new Map();     // sessionKey → timestamp (for stale sweep)
 
-  // SQLite state — initialized lazily
+  // SQLite state
   let db = null;
+  let dbInitAttempted = false;
   let usingSqlite = false;
+
+  // Decay timer
+  let decayInterval = null;
+  // Stale session sweep timer
+  let sweepInterval = null;
+
+  // -------------------------------------------------------------------
+  // Config helpers
+  // -------------------------------------------------------------------
+
+  function cfg(key, fallback) {
+    return api.config?.[key] ?? fallback;
+  }
+
+  function getModel() { return cfg('model', 'google/gemini-2.5-flash'); }
+  function getConfidenceThreshold() { return cfg('confidenceThreshold', 0.7); }
+  function getHotListDecayDays() { return cfg('hotListDecayDays', 14); }
+  function getHotListLimit() { return cfg('hotListLimit', 3); }
+  function getAlertsChannel() { return cfg('alertsChannel', '1483698572326076498'); }
+  function getClassificationTimeoutMs() { return cfg('classificationTimeoutMs', 15000); }
 
   // -------------------------------------------------------------------
   // Session filter helpers
@@ -76,7 +113,7 @@ export default function reflectionGuard(api) {
   }
 
   function ensureDir(filePath) {
-    const dir = filePath.split('/').slice(0, -1).join('/');
+    const dir = dirname(filePath);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
   }
 
@@ -85,11 +122,10 @@ export default function reflectionGuard(api) {
   // -------------------------------------------------------------------
 
   function initDb() {
-    if (db !== null) return usingSqlite;
+    if (dbInitAttempted) return usingSqlite;
 
     try {
-      // Dynamic import workaround — use createRequire since node:sqlite is built-in
-      const { DatabaseSync } = require('node:sqlite');
+      const { DatabaseSync } = require_('node:sqlite');
       const dbPath = getDbPath();
       ensureDir(dbPath);
       db = new DatabaseSync(dbPath);
@@ -115,6 +151,7 @@ export default function reflectionGuard(api) {
           correction_id INTEGER REFERENCES corrections(id),
           category TEXT NOT NULL,
           summary TEXT NOT NULL,
+          pattern_hash TEXT,
           frequency INTEGER DEFAULT 1,
           last_seen TEXT NOT NULL,
           active INTEGER DEFAULT 1
@@ -123,12 +160,22 @@ export default function reflectionGuard(api) {
         CREATE INDEX IF NOT EXISTS idx_corrections_date ON corrections(date);
         CREATE INDEX IF NOT EXISTS idx_corrections_category ON corrections(category);
         CREATE INDEX IF NOT EXISTS idx_hot_list_active ON hot_list(active);
+        CREATE INDEX IF NOT EXISTS idx_hot_list_pattern ON hot_list(pattern_hash);
       `);
 
+      // Add pattern_hash column if upgrading from v1
+      try {
+        db.exec(`ALTER TABLE hot_list ADD COLUMN pattern_hash TEXT`);
+      } catch (_) { /* column already exists */ }
+
       usingSqlite = true;
+      dbInitAttempted = true;
       api.logger?.info?.('[reflection-guard] SQLite initialized at', dbPath);
+
+      // Start hourly decay timer
+      startDecayTimer();
     } catch (err) {
-      db = 'failed'; // Mark as attempted so we don't retry
+      dbInitAttempted = true;
       usingSqlite = false;
       api.logger?.warn?.('[reflection-guard] SQLite unavailable, falling back to JSONL:', err.message);
     }
@@ -137,11 +184,58 @@ export default function reflectionGuard(api) {
   }
 
   // -------------------------------------------------------------------
+  // Decay timer (hourly, not on every read) — Issue #10
+  // -------------------------------------------------------------------
+
+  function startDecayTimer() {
+    if (decayInterval) return;
+    decayInterval = setInterval(() => {
+      runDecay();
+    }, 60 * 60 * 1000); // hourly
+    // Also run once immediately
+    runDecay();
+  }
+
+  function runDecay() {
+    if (!usingSqlite || !db) return;
+    try {
+      const decayDays = getHotListDecayDays();
+      const cutoff = new Date(Date.now() - decayDays * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+      db.prepare(`UPDATE hot_list SET active = 0 WHERE active = 1 AND last_seen < ?`).run(cutoff);
+    } catch (e) {
+      api.logger?.warn?.('[reflection-guard] Decay sweep failed:', e.message);
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // Stale session sweep (hourly) — Issue #11
+  // -------------------------------------------------------------------
+
+  function startSweepTimer() {
+    if (sweepInterval) return;
+    const ONE_HOUR = 60 * 60 * 1000;
+    sweepInterval = setInterval(() => {
+      const cutoff = Date.now() - ONE_HOUR;
+      for (const [key, ts] of sessionLastSeen) {
+        if (ts < cutoff) {
+          priorAssistantMsg.delete(key);
+          pendingInjection.delete(key);
+          classifying.delete(key);
+          pendingQueue.delete(key);
+          sessionLastSeen.delete(key);
+        }
+      }
+    }, ONE_HOUR);
+  }
+
+  startSweepTimer();
+
+  // -------------------------------------------------------------------
   // Storage: SQLite or JSONL fallback
   // -------------------------------------------------------------------
 
   function storeCorrection({ date, sessionKey, category, confidence, reasoning, correctionText, assistantContext }) {
-    if (initDb() && db && db !== 'failed') {
+    if (initDb() && usingSqlite && db) {
       const stmt = db.prepare(`
         INSERT INTO corrections (date, session_key, category, confidence, reasoning, correction_text, assistant_context)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -150,7 +244,7 @@ export default function reflectionGuard(api) {
       return Number(result.lastInsertRowid);
     }
 
-    // JSONL fallback
+    // JSONL fallback — consistent truncation with SQLite (no truncation)
     const queuePath = getQueuePath();
     ensureDir(queuePath);
     const entry = JSON.stringify({
@@ -161,7 +255,7 @@ export default function reflectionGuard(api) {
       confidence,
       reasoning,
       correctionText,
-      assistantContext: assistantContext?.slice(0, 2000),
+      assistantContext, // Issue #15: no truncation, consistent with SQLite
     });
     try {
       appendFileSync(queuePath, entry + '\n', 'utf8');
@@ -172,7 +266,7 @@ export default function reflectionGuard(api) {
   }
 
   function updateTriageResult(correctionId, triageResult, mechanicalFix) {
-    if (!usingSqlite || !db || db === 'failed' || correctionId == null) return;
+    if (!usingSqlite || !db || correctionId == null) return;
     try {
       const stmt = db.prepare(`UPDATE corrections SET triage_result = ?, mechanical_fix_proposed = ? WHERE id = ?`);
       stmt.run(triageResult, mechanicalFix ? JSON.stringify(mechanicalFix) : null, correctionId);
@@ -181,31 +275,48 @@ export default function reflectionGuard(api) {
     }
   }
 
+  // Issue #4: dedup on category + summary via pattern_hash
+  function computePatternHash(category, summary) {
+    // Simple deterministic hash — good enough for dedup
+    const input = `${category}::${summary}`;
+    let hash = 0;
+    for (let i = 0; i < input.length; i++) {
+      hash = ((hash << 5) - hash + input.charCodeAt(i)) | 0;
+    }
+    return 'ph_' + Math.abs(hash).toString(36);
+  }
+
   function upsertHotList(correctionId, category, summary) {
-    if (!usingSqlite || !db || db === 'failed') return;
+    if (!usingSqlite || !db) return;
     try {
       const now = new Date().toISOString().split('T')[0];
-      const existing = db.prepare(`SELECT id, frequency FROM hot_list WHERE category = ? AND active = 1`).get(category);
+      const hash = computePatternHash(category, summary);
+
+      // Issue #4: match on pattern_hash (category + summary), not just category
+      const existing = db.prepare(
+        `SELECT id, frequency FROM hot_list WHERE pattern_hash = ? AND active = 1`
+      ).get(hash);
+
       if (existing) {
-        db.prepare(`UPDATE hot_list SET frequency = ?, last_seen = ?, summary = ?, correction_id = ? WHERE id = ?`)
-          .run(existing.frequency + 1, now, summary, correctionId, existing.id);
+        db.prepare(`UPDATE hot_list SET frequency = ?, last_seen = ?, correction_id = ? WHERE id = ?`)
+          .run(existing.frequency + 1, now, correctionId, existing.id);
       } else {
-        db.prepare(`INSERT INTO hot_list (correction_id, category, summary, last_seen) VALUES (?, ?, ?, ?)`)
-          .run(correctionId, category, summary, now);
+        db.prepare(`INSERT INTO hot_list (correction_id, category, summary, pattern_hash, last_seen) VALUES (?, ?, ?, ?, ?)`)
+          .run(correctionId, category, summary, hash, now);
       }
     } catch (e) {
       api.logger?.warn?.('[reflection-guard] Failed to upsert hot_list:', e.message);
     }
   }
 
-  function getActiveHotList(limit = 3) {
-    if (!usingSqlite || !db || db === 'failed') return [];
+  function getActiveHotList() {
+    if (!usingSqlite || !db) return [];
     try {
-      // Decay: deactivate entries not seen in 14 days
-      const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-      db.prepare(`UPDATE hot_list SET active = 0 WHERE active = 1 AND last_seen < ?`).run(cutoff);
-
-      return db.prepare(`SELECT category, summary, frequency FROM hot_list WHERE active = 1 ORDER BY frequency DESC, last_seen DESC LIMIT ?`).all(limit);
+      const limit = getHotListLimit();
+      // Decay now runs on timer, not here (Issue #10)
+      return db.prepare(
+        `SELECT category, summary, frequency FROM hot_list WHERE active = 1 ORDER BY frequency DESC, last_seen DESC LIMIT ?`
+      ).all(limit);
     } catch (e) {
       api.logger?.warn?.('[reflection-guard] Failed to query hot_list:', e.message);
       return [];
@@ -213,13 +324,13 @@ export default function reflectionGuard(api) {
   }
 
   // -------------------------------------------------------------------
-  // Triage: can this correction be mechanically prevented?
+  // JSON parsing — Issue #6: non-greedy regex
   // -------------------------------------------------------------------
 
   function parseJsonResult(text) {
     if (!text) return null;
     const cleaned = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-    const match = cleaned.match(/\{[\s\S]*\}/);
+    const match = cleaned.match(/\{[\s\S]*?\}/); // non-greedy
     if (!match) return null;
     try {
       return JSON.parse(match[0]);
@@ -227,6 +338,45 @@ export default function reflectionGuard(api) {
       return null;
     }
   }
+
+  // -------------------------------------------------------------------
+  // Issue #7: Result validation
+  // -------------------------------------------------------------------
+
+  function validateClassification(result) {
+    if (!result || typeof result !== 'object') return null;
+
+    // The v3 classifier prompt outputs: classification, confidence, reasoning
+    // The fallback prompt outputs: label, confidence, category, reasoning
+    const label = result.classification || result.label;
+    if (!label || !['CORRECTION', 'NOT_CORRECTION', 'OK'].includes(label)) return null;
+
+    const confidence = Number(result.confidence);
+    if (isNaN(confidence) || confidence < 0 || confidence > 1) return null;
+
+    // Normalize to internal format
+    return {
+      isCorrection: label === 'CORRECTION',
+      confidence,
+      category: result.category || 'OTHER',
+      reasoning: typeof result.reasoning === 'string' ? result.reasoning : 'Pattern detected',
+      userCorrection: result.user_correction || null,
+    };
+  }
+
+  function validateTriageResult(result) {
+    if (!result || typeof result !== 'object') return null;
+    if (typeof result.preventable !== 'boolean') return null;
+    return {
+      preventable: result.preventable,
+      hook_type: result.hook_type || null,
+      description: typeof result.description === 'string' ? result.description : '',
+    };
+  }
+
+  // -------------------------------------------------------------------
+  // Triage: can this correction be mechanically prevented?
+  // -------------------------------------------------------------------
 
   async function triageCorrection(correctionId, category, reasoning, correctionText) {
     if (!api.runtime?.subagent?.run) return;
@@ -239,12 +389,10 @@ export default function reflectionGuard(api) {
       }
     } catch (_) {}
 
-    // Gather existing plugin names for context
     let existingPlugins = '';
     try {
       const extDir = (process.env.HOME || '') + '/.openclaw/extensions';
       if (existsSync(extDir)) {
-        const { readdirSync } = require('fs');
         existingPlugins = readdirSync(extDir).join(', ');
       }
     } catch (_) {}
@@ -269,11 +417,12 @@ export default function reflectionGuard(api) {
         message: triageRequest,
         systemPrompt: triagePrompt,
         deliver: false,
-        model: 'gemini-2.5-flash',
+        model: getModel(),
       });
 
-      const runResult = await api.runtime.subagent.waitForRun({ runId, timeoutMs: 15000 });
-      const result = parseJsonResult(runResult?.text ?? runResult?.output ?? '');
+      const runResult = await api.runtime.subagent.waitForRun({ runId, timeoutMs: getClassificationTimeoutMs() });
+      const raw = parseJsonResult(runResult?.text ?? runResult?.output ?? '');
+      const result = validateTriageResult(raw);
 
       try {
         await api.runtime.subagent.deleteSession({ sessionKey: triageKey });
@@ -302,26 +451,12 @@ export default function reflectionGuard(api) {
   }
 
   // -------------------------------------------------------------------
-  // ACP Spawn: Dr. Claudius pattern for mechanical fixes
+  // Mechanical fix proposals — Issue #5: UUID instead of TOCTOU readdir
+  // Issue #13: documented as propose-only, no auto-builder
   // -------------------------------------------------------------------
 
-  function getNextFixNumber() {
-    const fixesDir = getFixesDir();
-    ensureDir(fixesDir + '/dummy');
-    try {
-      const { readdirSync } = require('fs');
-      const files = readdirSync(fixesDir).filter(f => /^fix-\d+-plan\.md$/.test(f));
-      if (files.length === 0) return 1;
-      const nums = files.map(f => parseInt(f.match(/fix-(\d+)/)[1], 10));
-      return Math.max(...nums) + 1;
-    } catch (_) {
-      return 1;
-    }
-  }
-
   async function proposeMechanicalFix(correctionId, category, reasoning, correctionText, triageResult) {
-    const fixNum = getNextFixNumber();
-    const fixId = String(fixNum).padStart(3, '0');
+    const fixId = randomUUID().slice(0, 8); // Short UUID
     const planPath = join(getFixesDir(), `fix-${fixId}-plan.md`);
 
     const planContent = [
@@ -347,14 +482,14 @@ export default function reflectionGuard(api) {
       `Create or modify an OpenClaw plugin hook at ~/.openclaw/extensions/ that intercepts via \`${triageResult.hook_type}\` to prevent this pattern.`,
       '',
       '## Status',
-      'Awaiting approval in #alerts.',
+      'Awaiting manual approval. React in #alerts or apply via Dr. Claudius.',
+      '**Note:** Auto-builder not yet wired. Approved fixes must be applied manually or via ACP session.',
     ].join('\n');
 
     ensureDir(planPath);
     writeFileSync(planPath, planContent, 'utf8');
     api.logger?.info?.(`[reflection-guard] Fix plan written: ${planPath}`);
 
-    // Post to Discord #alerts
     const alertMessage = [
       `**[Reflection Guard] Mechanical Fix Proposed — fix-${fixId}**`,
       '',
@@ -364,13 +499,13 @@ export default function reflectionGuard(api) {
       '',
       `Plan: \`${planPath}\``,
       '',
-      'React ✅ to approve, ❌ to reject.',
+      'Apply manually or via Dr. Claudius ACP session.',
     ].join('\n');
 
     try {
       if (api.runtime?.messaging?.send) {
         await api.runtime.messaging.send({
-          channel: '1483698572326076498',
+          channel: getAlertsChannel(),
           content: alertMessage,
         });
         api.logger?.info?.(`[reflection-guard] Fix proposal posted to #alerts`);
@@ -383,13 +518,42 @@ export default function reflectionGuard(api) {
   }
 
   // -------------------------------------------------------------------
-  // Classification — async, non-blocking
+  // Classification — async, with queue for in-flight dedup (Issue #2)
   // -------------------------------------------------------------------
 
   async function classifyAsync(sessionKey, assistantText, userText) {
-    if (classifying.has(sessionKey)) return;
-    classifying.add(sessionKey);
+    // Issue #2: if already classifying, queue instead of dropping
+    if (classifying.has(sessionKey)) {
+      if (!pendingQueue.has(sessionKey)) pendingQueue.set(sessionKey, []);
+      pendingQueue.get(sessionKey).push({ assistantText, userText });
+      // Also write to JSONL as durable fallback
+      writeToQueue(assistantText, userText, sessionKey);
+      return;
+    }
 
+    const classifyPromise = doClassify(sessionKey, assistantText, userText);
+    classifying.set(sessionKey, classifyPromise);
+
+    try {
+      await classifyPromise;
+    } finally {
+      classifying.delete(sessionKey);
+
+      // Process queued items (one at a time)
+      if (pendingQueue.has(sessionKey)) {
+        const queued = pendingQueue.get(sessionKey);
+        pendingQueue.delete(sessionKey);
+        if (queued.length > 0) {
+          const next = queued[queued.length - 1]; // classify most recent
+          classifyAsync(sessionKey, next.assistantText, next.userText).catch(err => {
+            api.logger?.error?.('[reflection-guard] Queued classification failed:', err.message);
+          });
+        }
+      }
+    }
+  }
+
+  async function doClassify(sessionKey, assistantText, userText) {
     try {
       const classifierPath = getClassifierPromptPath();
       let systemPrompt = FALLBACK_CLASSIFIER_PROMPT;
@@ -401,22 +565,18 @@ export default function reflectionGuard(api) {
         }
       }
 
+      // Match v3 classifier prompt input format
       const classificationRequest = [
         'Classify the following exchange.',
         '',
-        '<assistant_message>',
-        assistantText.slice(0, 2000),
-        '</assistant_message>',
+        `ASSISTANT: ${assistantText.slice(0, 3000)}`,
         '',
-        '<user_message>',
-        userText.slice(0, 1000),
-        '</user_message>',
+        `USER: ${userText.slice(0, 1000)}`,
         '',
-        'Respond ONLY in this JSON format (no markdown, no explanation):',
-        '{"label":"CORRECTION"|"OK","confidence":0.0-1.0,"category":"CATEGORY","reasoning":"brief","user_correction":"what user said should be done differently"}',
+        'Respond ONLY with a JSON object. No markdown, no explanation.',
       ].join('\n');
 
-      let result = null;
+      let raw = null;
 
       if (api.runtime?.subagent?.run) {
         const classifyKey = `agent:reflection-guard:classify:${Date.now()}`;
@@ -426,11 +586,14 @@ export default function reflectionGuard(api) {
             message: classificationRequest,
             systemPrompt,
             deliver: false,
-            model: 'gemini-2.5-flash',
+            model: getModel(),
           });
 
-          const runResult = await api.runtime.subagent.waitForRun({ runId, timeoutMs: 15000 });
-          result = parseJsonResult(runResult?.text ?? runResult?.output ?? '');
+          const runResult = await api.runtime.subagent.waitForRun({
+            runId,
+            timeoutMs: getClassificationTimeoutMs(),
+          });
+          raw = parseJsonResult(runResult?.text ?? runResult?.output ?? '');
 
           try {
             await api.runtime.subagent.deleteSession({ sessionKey: classifyKey });
@@ -440,18 +603,20 @@ export default function reflectionGuard(api) {
         }
       }
 
+      // Issue #7: validate result
+      const result = validateClassification(raw);
       if (!result) {
         writeToQueue(assistantText, userText, sessionKey);
         return;
       }
 
-      if (result.label === 'CORRECTION' && result.confidence > 0.7) {
+      const threshold = getConfidenceThreshold();
+      if (result.isCorrection && result.confidence >= threshold) {
         const date = new Date().toISOString().split('T')[0];
-        const category = result.category || 'Uncategorised';
-        const reasoning = result.reasoning || 'Pattern detected';
-        const correctionText = result.user_correction || userText.slice(0, 200);
+        const category = result.category || 'OTHER';
+        const reasoning = result.reasoning;
+        const correctionText = result.userCorrection || userText.slice(0, 200);
 
-        // Store to SQLite (or JSONL fallback)
         const correctionId = storeCorrection({
           date,
           sessionKey,
@@ -459,23 +624,19 @@ export default function reflectionGuard(api) {
           confidence: result.confidence,
           reasoning,
           correctionText,
-          assistantContext: assistantText.slice(0, 2000),
+          assistantContext: assistantText, // Issue #15: no truncation
         });
 
-        // Inject pending summary for next turn
         const summary = `${category}: ${reasoning}`;
         pendingInjection.set(sessionKey, summary);
         api.logger?.info?.('[reflection-guard] Correction logged:', summary);
 
-        // Triage asynchronously (don't block the main flow)
         triageCorrection(correctionId, category, reasoning, correctionText).catch(err => {
           api.logger?.warn?.('[reflection-guard] Triage async error:', err.message);
         });
       }
     } catch (err) {
       api.logger?.error?.('[reflection-guard] Classification error:', err.message);
-    } finally {
-      classifying.delete(sessionKey);
     }
   }
 
@@ -485,7 +646,7 @@ export default function reflectionGuard(api) {
     const entry = JSON.stringify({
       ts: new Date().toISOString(),
       sessionKey,
-      assistantText: assistantText.slice(0, 2000),
+      assistantText: assistantText.slice(0, 3000),
       userText: userText.slice(0, 1000),
     });
     try {
@@ -500,13 +661,24 @@ export default function reflectionGuard(api) {
   // -------------------------------------------------------------------
 
   // 1. Inject hot list + pending correction at session/turn start
-  api.on('before_agent_start', (event, ctx) => {
+  api.on('before_agent_start', async (event, ctx) => {
     if (shouldSkip(ctx.sessionKey)) return;
+    sessionLastSeen.set(ctx.sessionKey, Date.now());
+
+    // Issue #3: if classification in-flight, wait briefly so injection lands this turn
+    if (classifying.has(ctx.sessionKey)) {
+      try {
+        await Promise.race([
+          classifying.get(ctx.sessionKey),
+          new Promise(resolve => setTimeout(resolve, 2000)), // 2s max wait
+        ]);
+      } catch (_) {}
+    }
 
     const parts = [];
 
-    // Hot list injection (session start)
-    const hotItems = getActiveHotList(3);
+    // Hot list injection
+    const hotItems = getActiveHotList();
     if (hotItems.length > 0) {
       const lines = hotItems.map((item, i) =>
         `${i + 1}. ${item.category} (${item.frequency}x): ${item.summary}`
@@ -531,6 +703,7 @@ export default function reflectionGuard(api) {
   // 2. After each LLM turn: classify user msg vs prior assistant msg
   api.on('llm_output', (event, ctx) => {
     if (!ctx.sessionKey || shouldSkip(ctx.sessionKey)) return;
+    sessionLastSeen.set(ctx.sessionKey, Date.now());
 
     const userText = event.userTexts?.join('\n') ?? '';
     const currentAssistantText = event.assistantTexts?.join('\n') ?? event.text ?? event.output ?? '';
@@ -560,12 +733,14 @@ export default function reflectionGuard(api) {
     priorAssistantMsg.delete(ctx.sessionKey);
     pendingInjection.delete(ctx.sessionKey);
     classifying.delete(ctx.sessionKey);
+    pendingQueue.delete(ctx.sessionKey);
     subagentSessions.delete(ctx.sessionKey);
+    sessionLastSeen.delete(ctx.sessionKey);
   });
 }
 
 // -------------------------------------------------------------------
-// Fallback classifier prompt
+// Fallback classifier prompt (used when file-based prompt is missing)
 // -------------------------------------------------------------------
 
 const FALLBACK_CLASSIFIER_PROMPT = `You are a correction classifier for an AI assistant conversation.
@@ -586,10 +761,8 @@ NOT a correction:
 - The user agreeing with the assistant and moving on
 - The user asking for a minor tweak without implying the assistant was wrong
 
-Categories: PROCESS_VIOLATION | FACTUAL_ERROR | STYLE_VIOLATION | ASSUMPTION_WRONG | RULE_REPEATED | SCOPE_DRIFT | OTHER
-
-Respond ONLY in this JSON format. No markdown, no preamble:
-{"label":"CORRECTION"|"OK","confidence":0.0-1.0,"category":"CATEGORY","reasoning":"One sentence explanation","user_correction":"What the user said the assistant should have done differently"}`;
+Respond ONLY with a JSON object:
+{"classification":"CORRECTION"|"NOT_CORRECTION","confidence":0.0-1.0,"reasoning":"One sentence explanation"}`;
 
 // -------------------------------------------------------------------
 // Fallback triage prompt

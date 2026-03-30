@@ -1,6 +1,38 @@
 {
   "id": "reflection-guard",
   "name": "Reflection Guard",
-  "description": "Auto-detects user corrections and appends them to data/lessons.md. Injects correction reminders into the next assistant turn.",
-  "configSchema": {}
+  "version": "2.0.0",
+  "description": "Auto-detects user corrections via LLM classification, stores to SQLite, triages into mechanical vs behavioral, and injects correction reminders into agent turns.",
+  "configSchema": {
+    "model": {
+      "type": "string",
+      "default": "google/gemini-2.5-flash",
+      "description": "Model used for classification and triage subagent calls"
+    },
+    "confidenceThreshold": {
+      "type": "number",
+      "default": 0.7,
+      "description": "Minimum confidence to treat a classification as a correction"
+    },
+    "hotListDecayDays": {
+      "type": "number",
+      "default": 14,
+      "description": "Days after which inactive hot list entries are deactivated"
+    },
+    "hotListLimit": {
+      "type": "number",
+      "default": 3,
+      "description": "Maximum number of hot list items injected per turn"
+    },
+    "alertsChannel": {
+      "type": "string",
+      "default": "1483698572326076498",
+      "description": "Discord channel ID for mechanical fix proposals"
+    },
+    "classificationTimeoutMs": {
+      "type": "number",
+      "default": 15000,
+      "description": "Timeout in ms for classification and triage subagent calls"
+    }
+  }
 }
