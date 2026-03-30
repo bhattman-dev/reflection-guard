@@ -1,0 +1,6 @@
+{
+  "id": "reflection-guard",
+  "name": "Reflection Guard",
+  "description": "Auto-detects user corrections and appends them to data/lessons.md. Injects correction reminders into the next assistant turn.",
+  "configSchema": {}
+}
